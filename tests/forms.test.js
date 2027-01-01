@@ -40,15 +40,18 @@ function anything() {
   });
 }
 
-function sandbox(pathname, fields) {
+// beh.lead / beh.w3f: "ok" (default), "fail" (the request rejects), "bad" (answers but not success)
+function sandbox(pathname, fields, beh = {}) {
   const calls = [];
   const storage = {};
+  const events = [];
+  const seen = { thanks: 0, errors: 0 };
   let submit = null;
   const form = {
     addEventListener: (ev, h) => { if (ev === "submit") submit = h; },
     querySelector: () => null,
-    appendChild: () => {},
-    set innerHTML(v) {},
+    appendChild: () => { seen.errors++; },
+    set innerHTML(v) { seen.thanks++; },
   };
   class FormData {
     constructor() { this.e = Object.entries(fields); }
@@ -65,10 +68,17 @@ function sandbox(pathname, fields) {
     requestAnimationFrame: () => 0, performance: { now: () => 0 },
     location: { pathname, href: `https://hopetrainingacademy.org${pathname}?gclid=G1` },
     sessionStorage: { getItem: (k) => (k in storage ? storage[k] : null), setItem: (k, v) => { storage[k] = String(v); } },
-    fetch: (url, opts) => { calls.push({ url, opts }); return Promise.resolve({ json: () => ({ success: true }) }); },
+    fetch: (url, opts) => {
+      calls.push({ url, opts });
+      const mode = (url === "/api/lead" ? beh.lead : beh.w3f) || "ok";
+      if (mode === "fail") return Promise.reject(new Error("network"));
+      if (url === "/api/lead") return Promise.resolve({ ok: mode === "ok", status: mode === "ok" ? 204 : 502 });
+      return Promise.resolve({ ok: true, json: () => ({ success: mode === "ok" }) });
+    },
+    gtag: (...a) => { events.push(a); },
     window: anything(), navigator: anything(), console: { log() {}, error() {} },
   };
-  return { ctx, calls, storage, submit: () => submit && submit({ preventDefault() {} }) };
+  return { ctx, calls, storage, events, seen, submit: () => submit && submit({ preventDefault() {} }) };
 }
 
 test("63 pages carry the shared lead-form script", () => {
@@ -122,3 +132,33 @@ test("the 8 pages with a lead form carry exactly one hidden botcheck honeypot in
     for (const m of form.match(/<textarea[^>]*name="message"[^>]*>/g) || []) assert.match(m, /maxlength="1500"/, p);
   }
 });
+
+// Card 2503 (sign-up message): the visitor sees "Thank you" if the relay saved the lead OR Web3Forms accepted it;
+// the error only when both fail. The Google event generate_lead fires once per submit, only when /api/lead is 2xx.
+const SIGNUP_PAGES = PAGES.filter((p) => path.relative(ROOT, p) !== "free-typing-test/index.html");
+const CASES = [
+  ["both succeed", {}, 1, 0, 1],
+  ["Web3Forms fails (rejects)", { w3f: "fail" }, 1, 0, 1],
+  ["Web3Forms answers not-success", { w3f: "bad" }, 1, 0, 1],
+  ["/api/lead fails, Web3Forms ok", { lead: "fail" }, 1, 0, 0],
+  ["/api/lead answers 5xx, Web3Forms ok", { lead: "bad" }, 1, 0, 0],
+  ["both fail", { lead: "fail", w3f: "fail" }, 0, 1, 0],
+];
+test("62 sign-up pages (all but the typing test, which keeps its own script)", () => {
+  assert.strictEqual(SIGNUP_PAGES.length, 62);
+});
+for (const file of SIGNUP_PAGES) {
+  const rel = path.relative(ROOT, file);
+  test(`thank-you on either success, one generate_lead per submit on relay 2xx: ${rel}`, async () => {
+    const html = fs.readFileSync(file, "utf8");
+    const pathname = "/" + rel.replace(/index\.html$/, "");
+    for (const [name, beh, thanks, errors, events] of CASES) {
+      const s = sandbox(pathname, { access_key: "k", first_name: "Ada", email: "ada@example.invalid" }, beh);
+      vm.runInNewContext(scriptBlock(html), s.ctx, { timeout: 1000 });
+      s.submit();
+      for (let i = 0; i < 4; i++) await new Promise((r) => setImmediate(r));
+      assert.deepStrictEqual([s.seen.thanks, s.seen.errors, s.events.length], [thanks, errors, events], `${name}: ${rel}`);
+      if (events) assert.strictEqual(JSON.stringify(s.events[0]), JSON.stringify(["event", "generate_lead", { page: pathname }]), "page path only");
+    }
+  });
+}
