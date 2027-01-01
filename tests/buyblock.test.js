@@ -9,6 +9,8 @@ const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 
 const ROOT = path.join(__dirname, "..");
+// card 2503 A: product pages allowed to carry one lead form (Ad Grant sterile processing lane)
+const LEAD_FORM_PAGES = new Set(["sterile-processing-technician-voucher-included"]);
 const rows = JSON.parse(fs.readFileSync(path.join(ROOT, "data", "course-buy-data.json"), "utf8"));
 const page = (slug) => fs.readFileSync(path.join(ROOT, "courses", slug, "index.html"), "utf8");
 const label = (price) => "$" + (Number(price) % 1 === 0 ? Number(price).toLocaleString("en-US") : Number(price).toLocaleString("en-US", { minimumFractionDigits: 2 }));
@@ -118,7 +120,17 @@ for (const row of rows) {
 
   test(`${row.slug}: no form in the path, tags and product data intact`, () => {
     const html = page(row.slug);
-    assert.ok(!/<form\b/i.test(html) && !/mailto:/i.test(html), "no form and no mailto on a product page");
+    // the path from price to store stays form-free: no form and no mailto inside the buy block
+    const buyBox = html.slice(html.indexOf("<!-- buy-block:start -->"), html.indexOf("<!-- buy-block:end -->"));
+    assert.ok(!/<form\b/i.test(buyBox) && !/mailto:/i.test(buyBox), "no form and no mailto in the buy block");
+    // card 2503 A: the one product page listed in LEAD_FORM_PAGES may carry exactly ONE lead form, and only inside
+    // its id="register" block outside the buy block. Every other product page still fails if a form appears.
+    const forms = html.match(/<form\b/gi) || [];
+    if (LEAD_FORM_PAGES.has(row.slug)) {
+      assert.strictEqual(forms.length, 1, "exactly one lead form on a listed page");
+      assert.match(html, /<div class="card" id="register"[^>]*>[\s\S]*<form class="lead-form"[^>]*>[\s\S]*<\/form>/, "the form sits in the id=register block");
+    } else assert.strictEqual(forms.length, 0, "no form on a product page");
+    assert.ok(!/mailto:/i.test(html), "no mailto on a product page");
     assert.ok(html.includes("G-HB7VCGD91F") && html.includes("AW-826975988") && html.includes("store.hopetrainingacademy.org'"), "tags and cross-domain linker still present");
     const ld = html.match(/<!-- buy-block-head:start --><script type="application\/ld\+json">(.*?)<\/script>/s);
     const product = JSON.parse(ld[1]);
